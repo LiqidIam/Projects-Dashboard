@@ -14,7 +14,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(APP_DIR, "hq_data.json")
 DEFAULTS = dict(root="", github_user="", token="", show_forks=False,
                 sort_by="commit", group="local", run_overrides={},
-                downloads="", intake=True, intake_all=True, dismissed=[], intake_history={}, theme=None, sound=True, ops=[], moved=[])
+                downloads="", intake=True, intake_all=True, dismissed=[], intake_history={}, theme=None, sound=True, ops=[], moved=[], fullscreen=False, archive_after="trash", archive_dir="")
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 THEME_DEFAULT = dict(preset="Синяя ночь", base="Синяя ночь", mode="gradient", c1="#0b1020", c2="#1c2c5c", panel="#141b2d",
@@ -410,7 +410,8 @@ def public_settings():
     s = load()
     return dict(root=s["root"], github_user=s["github_user"], show_forks=s["show_forks"], sort_by=s["sort_by"],
                 group=s["group"], has_token=bool(s["token"]), downloads=downloads_dir(s),
-                intake=s["intake"], intake_all=s["intake_all"], sound=s["sound"], git_found=bool(GIT), data_file=DATA)
+                intake=s["intake"], intake_all=s["intake_all"], sound=s["sound"], fullscreen=s["fullscreen"],
+                archive_after=s["archive_after"], archive_dir=s["archive_dir"], git_found=bool(GIT), data_file=DATA)
 
 
 # ---------- действия ----------
@@ -435,6 +436,12 @@ def a_settings(b):
             s[k] = bool(b[k])
     if "sound" in b:
         s["sound"] = bool(b["sound"])
+    if "fullscreen" in b:
+        s["fullscreen"] = bool(b["fullscreen"])
+    if b.get("archive_after") in ("trash", "folder", "keep"):
+        s["archive_after"] = b["archive_after"]
+    if "archive_dir" in b:
+        s["archive_dir"] = str(b["archive_dir"]).strip().strip('"')
     if isinstance(b.get("theme"), dict):
         s["theme"] = clean_theme(b["theme"])
     if b.get("sort_by") in ("name", "created", "commit"):
@@ -931,6 +938,27 @@ def prune_ops(s):
     s["ops"] = keep
 
 
+def to_recycle(path):
+    if not IS_WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FO(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                        ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+        op = FO()
+        op.wFunc = 3
+        op.pFrom = wintypes.LPCWSTR(os.path.abspath(path) + "\0")
+        op.fFlags = 0x40 | 0x10 | 0x4 | 0x400
+        r = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return r == 0 and not op.fAnyOperationsAborted and not os.path.exists(path)
+    except Exception:
+        return False
+
+
 def a_intake_extract(b):
     s, p, name, pd = intake_args(b)
     if not p or not pd:
@@ -965,18 +993,32 @@ def a_intake_extract(b):
             a.close()
     except Exception as e:
         return dict(ok=False, msg="Ошибка распаковки: %s" % e)
-    stored, note = "", ""
+    stored, note, how, key = "", "", "keep", akey(p)
+    mode = s["archive_after"]
     try:
-        sd = os.path.join(bdir, "_archive")
-        os.makedirs(sd, exist_ok=True)
-        stored = shutil.move(p, unique(os.path.join(sd, os.path.basename(p))))
+        if mode == "trash":
+            if not to_recycle(p):
+                raise OSError("корзина недоступна")
+            how = "trash"
+        elif mode == "folder":
+            sd = s["archive_dir"] or os.path.join(s["root"], ".hq_archives")
+            os.makedirs(sd, exist_ok=True)
+            stored = shutil.move(p, unique(os.path.join(sd, os.path.basename(p))))
+            how = "folder"
     except Exception as e:
-        note = ". Архив удалить не удалось: %s" % e
-        if akey(p) not in s["dismissed"]:
-            s["dismissed"].append(akey(p))
+        try:
+            sd = os.path.join(bdir, "_archive")
+            os.makedirs(sd, exist_ok=True)
+            stored = shutil.move(p, unique(os.path.join(sd, os.path.basename(p))))
+            how = "folder"
+            note = ". Не удалось выполнить выбранное действие (%s) — архив перенесён в копии откатов" % e
+        except Exception as e2:
+            note = ". Архив убрать не удалось: %s" % e2
+    if how == "keep" and key not in s["dismissed"] and os.path.exists(p):
+        s["dismissed"].append(key)
     with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(dict(added=added, replaced=replaced, archive_orig=p, archive_stored=stored,
-                       project=name, archive=os.path.basename(p)), f, ensure_ascii=False)
+                       archive_how=how, archive_key=key, project=name, archive=os.path.basename(p)), f, ensure_ascii=False)
     nc = os.path.normcase
     s["moved"] = [m for m in s["moved"] if nc(os.path.abspath(m["path"])) != nc(os.path.abspath(p))]
     s["ops"].insert(0, dict(id=opid, ts=iso(time.time()), project=name, archive=os.path.basename(p), dir=bdir,
@@ -1032,12 +1074,21 @@ def a_undo(b):
                 break
             d = os.path.dirname(d)
     stored, orig = man.get("archive_stored"), man.get("archive_orig")
-    if stored and os.path.isfile(stored):
+    how, extra = man.get("archive_how", "folder"), ""
+    dl_norm = os.path.normcase(os.path.abspath(downloads_dir(s)))
+    if how == "folder" and stored and os.path.isfile(stored):
         tdir = os.path.dirname(orig) if orig and os.path.isdir(os.path.dirname(orig)) else downloads_dir(s)
         dest = unique(os.path.join(tdir, os.path.basename(stored)))
         shutil.move(stored, dest)
-        if os.path.normcase(os.path.abspath(tdir)) != os.path.normcase(os.path.abspath(downloads_dir(s))):
+        if os.path.normcase(os.path.abspath(tdir)) != dl_norm:
             s["moved"].append(dict(path=dest, project=op["project"]))
+    elif how == "trash":
+        extra = ". Архив лежит в корзине — верните его оттуда вручную"
+    elif how == "keep" and orig and os.path.isfile(orig):
+        k = man.get("archive_key")
+        s["dismissed"] = [x for x in s["dismissed"] if x != k]
+        if os.path.normcase(os.path.abspath(os.path.dirname(orig))) != dl_norm:
+            s["moved"].append(dict(path=orig, project=op["project"]))
     s["ops"] = [o for o in s["ops"] if o["id"] != op["id"]]
     if not skipped:
         shutil.rmtree(op["dir"], ignore_errors=True)
@@ -1045,7 +1096,7 @@ def a_undo(b):
     msg = "Откат «%s»: возвращено %d, удалено %d" % (op["archive"], restored, removed)
     if skipped:
         msg += ", не тронуто (изменены позже): %d" % len(skipped)
-    return dict(ok=True, msg=msg)
+    return dict(ok=True, msg=msg + extra)
 
 
 def a_ops():
@@ -1367,11 +1418,8 @@ input[type=color]{width:64px;height:36px}
 .files{max-height:160px;overflow:auto;padding:8px;background:var(--in);border-radius:8px;border:1px solid var(--bd)}
 .keys{display:grid;grid-template-columns:1fr 1fr;gap:6px 18px;margin-top:8px}.krow{display:flex;gap:10px;align-items:center}
 kbd{background:var(--p2);border:1px solid var(--bd);border-bottom-width:2px;border-radius:6px;padding:2px 7px;font:12px Consolas,monospace;white-space:nowrap}
-#fszone{position:fixed;top:0;left:0;right:0;height:10px;z-index:30;display:none}.full #fszone{display:block}
-#fsbar{position:fixed;top:0;left:50%;transform:translate(-50%,-130%);z-index:31;display:flex;gap:8px;padding:8px;transition:transform .25s;pointer-events:none}
-.full #fszone:hover+#fsbar,.full #fsbar:hover{transform:translate(-50%,10px);pointer-events:auto}
 @media(prefers-reduced-motion:reduce){.card,.irow,.t,#ov,.modal{animation-duration:.001s!important}}
-</style></head><body><div id="fszone"></div><div id="fsbar" class="panel"><button class="btn" id="fmin">Свернуть</button><button class="btn" id="fexit">Выйти из полного экрана</button><button class="btn" id="fquit">Закрыть приложение</button></div><div id="bgfx"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div></div>
+</style></head><body><div id="bgfx"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div></div>
 <div id="app"><div class="side"><div class="panel"><button class="ib" id="bthm" title="Темы (Ctrl+T)" style="--c:var(--tx)"></button><button class="ib" id="bhist" title="История распаковок (Ctrl+H)" style="--c:var(--tx)"></button><button class="ib" id="bkeys" title="Горячие клавиши (F1)" style="--c:var(--tx)"></button><button class="ib" id="bset" title="Настройки (Ctrl+,)" style="--c:var(--tx)"></button></div></div>
 <main>
 <div class="panel top"><h1>Проекты</h1>
@@ -1575,14 +1623,23 @@ ${S.has_token?'<label class="chk"><input type="checkbox" id="sc"> Удалить
 <label>Папка загрузок (откуда брать архивы)</label><div class="row"><input id="sd" value="${esc(S.downloads)}"><button class="btn" id="sdb">Обзор…</button></div>
 <label class="chk"><input type="checkbox" id="si" ${S.intake?'checked':''}> Следить за папкой загрузок</label>
 <label class="chk"><input type="checkbox" id="sa" ${S.intake_all?'checked':''}> Показывать архивы, для которых не найден проект</label>
+<label>После распаковки архив</label><select id="saa"><option value="trash">отправлять в корзину</option><option value="folder">перемещать в папку</option><option value="keep">оставлять на месте</option></select>
+<div class="row" id="sadr"><input id="sad" value="${esc(S.archive_dir)}" placeholder="Папка для архивов (пусто — «.hq_archives» в папке проектов)"><button class="btn" id="sadb">Обзор…</button></div>
+<p class="muted">Корзина: архив можно достать оттуда вручную, при откате он сам не вернётся. Папка или «оставлять»: откат вернёт архив на место.</p>
+<label class="chk"><input type="checkbox" id="sfs" ${S.fullscreen?'checked':''}> Полноэкранный режим (F11, запоминается между запусками)</label>
 <label class="chk"><input type="checkbox" id="sn" ${S.sound?'checked':''}> Звуки интерфейса</label>
 <p class="muted">Данные хранятся в файле: ${esc(S.data_file)}. Не публикуйте его — там лежит токен.</p>
 <div class="foot"><button class="btn" id="sx">Отмена</button><button class="btn primary" id="ss">Сохранить</button></div>`);
 $('#sb').onclick=async()=>{const r=await api('/api/pick',{kind:'dir',initial:$('#sr').value});if(r.path)$('#sr').value=r.path};
 $('#sx').onclick=closeM;
+$('#saa').value=S.archive_after;const avis=()=>$('#sadr').style.display=$('#saa').value==='folder'?'flex':'none';avis();$('#saa').onchange=avis;
+$('#sadb').onclick=async()=>{const r=await api('/api/pick',{kind:'dir',initial:$('#sad').value});if(r.path)$('#sad').value=r.path};
 $('#sdb').onclick=async()=>{const r=await api('/api/pick',{kind:'dir',initial:$('#sd').value});if(r.path)$('#sd').value=r.path};
-$('#ss').onclick=async()=>{await api('/api/settings',{root:$('#sr').value,github_user:$('#su').value,token:$('#st').value,
-clear_token:!!($('#sc')&&$('#sc').checked),show_forks:$('#sf').checked,downloads:$('#sd').value,intake:$('#si').checked,intake_all:$('#sa').checked,sound:$('#sn').checked});closeM();load(true);INs='';loadIntake()}};
+$('#ss').onclick=async()=>{const pw=!!(window.pywebview&&pywebview.api&&pywebview.api.set_fullscreen),fsw=$('#sfs').checked;
+const body={root:$('#sr').value,github_user:$('#su').value,token:$('#st').value,
+clear_token:!!($('#sc')&&$('#sc').checked),show_forks:$('#sf').checked,downloads:$('#sd').value,intake:$('#si').checked,intake_all:$('#sa').checked,sound:$('#sn').checked,archive_after:$('#saa').value,archive_dir:$('#sad').value};
+if(!pw)body.fullscreen=fsw;await api('/api/settings',body);
+if(pw)await pywebview.api.set_fullscreen(fsw);closeM();load(true);INs='';loadIntake()}};
 $('#bref').onclick=()=>load(true);
 $('#bflt').onclick=()=>$('#filters').classList.toggle('open');
 document.addEventListener('click',e=>{if(!e.target.closest('#filters,#bflt'))$('#filters').classList.remove('open')});
@@ -1666,19 +1723,18 @@ $('#hx').onclick=closeM;document.querySelectorAll('[data-u]').forEach(b=>b.oncli
 const HK=[['Ctrl+K или /','Поиск'],['↑ ↓','Выбор проекта'],['Enter','Запустить выбранный'],['O','Открыть папку'],['G','Открыть на GitHub'],['P','Коммит и отправка'],['E','Файл запуска'],['Ctrl+U','Разархивировать первый архив'],['Ctrl+R / F5','Обновить'],['Ctrl+T','Темы'],['Ctrl+H','История распаковок'],['Ctrl+,','Настройки'],['Ctrl+1 / 2 / 3','Сортировка: имя / создание / коммит'],['Ctrl+G','Порядок групп'],['F1 или ?','Эта подсказка'],['F11','Полный экран'],['Ctrl+Q','Выйти из приложения'],['Esc','Закрыть окно / очистить поиск']];
 function keysModal(){modal(`<h2 style="text-align:center">Горячие клавиши</h2><div class="keys">${HK.map(h=>`<div class="krow"><kbd>${esc(h[0])}</kbd><span>${esc(h[1])}</span></div>`).join('')}</div>
 <p class="muted">Клавиши работают независимо от раскладки.</p><div class="foot"><button class="btn primary" id="kx">Закрыть</button></div>`);$('#kx').onclick=closeM}
-async function toggleFull(){if(!window.pywebview||!pywebview.api)return;const r=await pywebview.api.fullscreen();document.documentElement.classList.toggle('full',!!r)}
+async function toggleFull(){if(!window.pywebview||!pywebview.api)return;const r=await pywebview.api.fullscreen();S.fullscreen=!!r;const cb=document.getElementById('sfs');if(cb)cb.checked=!!r}
 function doQuit(){document.body.style.transition='opacity .2s';document.body.style.opacity=0;api('/api/quit',{})}
 function quitApp(){if(D.cloning){modal(`<h2>Выйти из приложения?</h2><p class="muted">Сейчас идёт клонирование — оно прервётся.</p><div class="foot"><button class="btn" id="qc">Отмена</button><button class="btn primary" id="qo">Выйти</button></div>`);$('#qc').onclick=closeM;$('#qo').onclick=doQuit;return}doQuit()}
 function setSort(v){S.sort_by=v;api('/api/settings',{sort_by:v});ANIM=true;render()}
 function cycleGroup(){const o=['local','remote','none'],n=o[(o.indexOf(S.group)+1)%3];S.group=n;api('/api/settings',{group:n});ANIM=true;render();
 toast('Порядок: '+({local:'сначала локальные',remote:'сначала только GitHub',none:'вперемешку'})[n],0,null,1)}
 $('#bquit').onclick=quitApp;$('#bhist').onclick=histModal;$('#bkeys').onclick=keysModal;
-$('#fmin').onclick=()=>pywebview.api.minimize();$('#fexit').onclick=toggleFull;$('#fquit').onclick=quitApp;
 const inField=t=>t&&['INPUT','SELECT','TEXTAREA'].includes(t.tagName);
 document.addEventListener('keydown',e=>{const c=e.code,ctrl=e.ctrlKey||e.metaKey,t=e.target;
 const mo=$('#ov').style.display==='grid'&&!$('#ov').classList.contains('closing');
 if(c==='Escape'){if(mo)closeM();else if(t&&t.id==='q'){t.value='';Q='';render();t.blur()}else $('#filters').classList.remove('open');return}
-if(c==='F11'){e.preventDefault();toggleFull();return}
+if(c==='F11'){if(window.pywebview){e.preventDefault();toggleFull()}return}
 if(c==='F5'||(ctrl&&c==='KeyR')){e.preventDefault();load(true);return}
 if(c==='F1'){e.preventDefault();keysModal();return}
 if(ctrl&&!e.shiftKey&&!e.altKey){const m={KeyK:()=>{if(mo)closeM();$('#q').focus();$('#q').select()},KeyT:themeModal,KeyH:histModal,Comma:()=>$('#bset').click(),KeyQ:quitApp,
@@ -1820,30 +1876,175 @@ def style_titlebar(title, bg="#0b1020", fg="#b8c2dc", bd="#27324d", dark=True):
         print("titlebar:", e)
 
 
+def fs_fix(title):
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        from ctypes import c_void_p, c_int, c_uint, c_ssize_t, byref
+        u32 = ctypes.windll.user32
+        u32.FindWindowW.restype = c_void_p
+        u32.FindWindowW.argtypes = [c_void_p, ctypes.c_wchar_p]
+        hw = u32.FindWindowW(None, title)
+        if not hw:
+            return
+        u32.SetWindowPos.argtypes = [c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_uint]
+        u32.SetWindowPos(hw, c_void_p(-2), 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
+        getl = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+        setl = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+        getl.restype, getl.argtypes = c_ssize_t, [c_void_p, c_int]
+        setl.restype, setl.argtypes = c_ssize_t, [c_void_p, c_int, c_ssize_t]
+        st = getl(hw, -16)
+        if st & 0x00C00000:
+            setl(hw, -16, st & ~0x00C40000)
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+            class MI(ctypes.Structure):
+                _fields_ = [("cb", ctypes.c_ulong), ("mon", RECT), ("work", RECT), ("flags", ctypes.c_ulong)]
+            u32.MonitorFromWindow.restype = c_void_p
+            u32.MonitorFromWindow.argtypes = [c_void_p, ctypes.c_ulong]
+            u32.GetMonitorInfoW.argtypes = [c_void_p, c_void_p]
+            mi = MI()
+            mi.cb = ctypes.sizeof(MI)
+            if u32.GetMonitorInfoW(u32.MonitorFromWindow(hw, 2), byref(mi)):
+                m = mi.mon
+                u32.SetWindowPos(hw, None, m.l, m.t, m.r - m.l, m.b - m.t, 0x0020 | 0x0004 | 0x0010)
+    except Exception as e:
+        print("fs_fix:", e)
+
+
+FSAVE = {}
+
+
+def win_fullscreen(title, on):
+    import ctypes
+    from ctypes import c_void_p, c_int, c_uint, c_ssize_t, byref, sizeof
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class WP(ctypes.Structure):
+        _fields_ = [("length", c_uint), ("flags", c_uint), ("showCmd", c_uint), ("pmin", POINT), ("pmax", POINT), ("rc", RECT)]
+
+    class MI(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_ulong), ("mon", RECT), ("work", RECT), ("flags", ctypes.c_ulong)]
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = c_void_p
+    u.FindWindowW.argtypes = [c_void_p, ctypes.c_wchar_p]
+    hw = u.FindWindowW(None, title)
+    if not hw:
+        return False
+    getl = getattr(u, "GetWindowLongPtrW", None) or u.GetWindowLongW
+    setl = getattr(u, "SetWindowLongPtrW", None) or u.SetWindowLongW
+    getl.restype, getl.argtypes = c_ssize_t, [c_void_p, c_int]
+    setl.restype, setl.argtypes = c_ssize_t, [c_void_p, c_int, c_ssize_t]
+    u.SetWindowPos.argtypes = [c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_uint]
+    u.GetWindowPlacement.argtypes = [c_void_p, c_void_p]
+    u.SetWindowPlacement.argtypes = [c_void_p, c_void_p]
+    u.GetWindowRect.argtypes = [c_void_p, c_void_p]
+    u.ShowWindow.argtypes = [c_void_p, c_int]
+    u.IsZoomed.argtypes = [c_void_p]
+    u.MonitorFromWindow.restype = c_void_p
+    u.MonitorFromWindow.argtypes = [c_void_p, ctypes.c_ulong]
+    u.GetMonitorInfoW.argtypes = [c_void_p, c_void_p]
+    NZ, NA, NO, FC = 0x0004, 0x0010, 0x0200, 0x0020
+
+    def settle(x, y, w, h):
+        u.SetWindowPos(hw, None, x, y, max(1, w - 1), h, NZ | NA | NO)
+        time.sleep(0.04)
+        u.SetWindowPos(hw, None, x, y, w, h, NZ | NA | NO | FC)
+    if on:
+        if "style" not in FSAVE:
+            wp, rc = WP(), RECT()
+            wp.length = sizeof(WP)
+            u.GetWindowPlacement(hw, byref(wp))
+            u.GetWindowRect(hw, byref(rc))
+            FSAVE.update(style=getl(hw, -16), wp=wp, rect=(rc.l, rc.t, rc.r - rc.l, rc.b - rc.t),
+                         zoomed=bool(u.IsZoomed(hw)))
+        if u.IsZoomed(hw):
+            u.ShowWindow(hw, 9)
+        mi = MI()
+        mi.cb = sizeof(MI)
+        u.GetMonitorInfoW(u.MonitorFromWindow(hw, 2), byref(mi))
+        setl(hw, -16, getl(hw, -16) & ~(0x00C00000 | 0x00040000))
+        m = mi.mon
+        w, h = m.r - m.l, m.b - m.t
+        u.SetWindowPos(hw, c_void_p(-2), m.l, m.t, w, h, FC | NO | 0x0040)
+        settle(m.l, m.t, w, h)
+        return True
+    if "style" in FSAVE:
+        style, wp, rect, zoomed = FSAVE.pop("style"), FSAVE.pop("wp"), FSAVE.pop("rect"), FSAVE.pop("zoomed")
+        setl(hw, -16, style)
+        if zoomed:
+            u.SetWindowPlacement(hw, byref(wp))
+            u.SetWindowPos(hw, None, 0, 0, 0, 0, 0x0002 | 0x0001 | NZ | NO | FC)
+        else:
+            x, y, w, h = rect
+            u.SetWindowPos(hw, None, x, y, w, h, NZ | NA | NO | FC)
+            settle(x, y, w, h)
+    return True
+
+
+def watch_restore(title):
+    if not IS_WIN:
+        return
+    import ctypes
+    from ctypes import c_void_p, c_int, c_ulong
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    u.FindWindowW.restype = c_void_p
+    u.FindWindowW.argtypes = [c_void_p, ctypes.c_wchar_p]
+    u.IsIconic.argtypes = [c_void_p]
+    u.GetForegroundWindow.restype = c_void_p
+    u.GetWindowThreadProcessId.argtypes = [c_void_p, c_void_p]
+    u.GetWindowThreadProcessId.restype = c_ulong
+    u.AttachThreadInput.argtypes = [c_ulong, c_ulong, c_int]
+    u.SetForegroundWindow.argtypes = [c_void_p]
+    u.BringWindowToTop.argtypes = [c_void_p]
+    u.FlashWindow.argtypes = [c_void_p, c_int]
+    k.GetCurrentThreadId.restype = c_ulong
+    was = False
+    while True:
+        time.sleep(0.25)
+        try:
+            hw = u.FindWindowW(None, title)
+            if not hw:
+                continue
+            ic = bool(u.IsIconic(hw))
+            if was and not ic:
+                time.sleep(0.15)
+                fg = u.GetForegroundWindow()
+                if fg != hw:
+                    me = k.GetCurrentThreadId()
+                    ft = u.GetWindowThreadProcessId(fg, None) if fg else 0
+                    if ft and ft != me:
+                        u.AttachThreadInput(me, ft, 1)
+                    u.BringWindowToTop(hw)
+                    u.SetForegroundWindow(hw)
+                    if ft and ft != me:
+                        u.AttachThreadInput(me, ft, 0)
+                u.FlashWindow(hw, 0)
+            was = ic
+        except Exception:
+            pass
+
+
 class Api:
     def __init__(self):
         self._win = None
         self._max = True
         self._full = False
+        self._pw = False
 
     def caption(self, bg, fg, bd, dark):
         if all(isinstance(x, str) and HEX.match(x) for x in (bg, fg, bd)):
             style_titlebar(TITLE, bg, fg, bd, bool(dark))
 
     def minimize(self):
-        if IS_WIN:
-            try:
-                import ctypes
-                u32 = ctypes.windll.user32
-                u32.FindWindowW.restype = ctypes.c_void_p
-                u32.FindWindowW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-                u32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-                hw = u32.FindWindowW(None, TITLE)
-                if hw:
-                    u32.ShowWindow(hw, 6)
-                    return
-            except Exception:
-                pass
         self._win.minimize()
 
     def toggle_max(self):
@@ -1853,10 +2054,36 @@ class Api:
             self._win.maximize()
         self._max = not self._max
 
+    def _apply(self, want):
+        want = bool(want)
+        if want == self._full:
+            return self._full
+        ok = False
+        if IS_WIN and not self._pw:
+            try:
+                ok = win_fullscreen(TITLE, want)
+            except Exception as e:
+                print("fullscreen:", e)
+        if not ok:
+            try:
+                self._win.toggle_fullscreen()
+                self._pw = want
+                if want:
+                    threading.Timer(0.35, lambda: fs_fix(TITLE)).start()
+            except Exception as e:
+                print("fullscreen fallback:", e)
+                return self._full
+        self._full = want
+        s = load()
+        s["fullscreen"] = want
+        save(s)
+        return want
+
     def fullscreen(self):
-        self._win.toggle_fullscreen()
-        self._full = not self._full
-        return self._full
+        return self._apply(not self._full)
+
+    def set_fullscreen(self, want):
+        return self._apply(want)
 
     def close(self):
         self._win.destroy()
@@ -1873,6 +2100,7 @@ def main():
     wv = get_webview()
     if wv:
         api = Api()
+        fs = bool(load()["fullscreen"])
         kw = dict(width=1100, height=760, min_size=(400, 480), background_color="#0b1020", js_api=api,
                   maximized=True, text_select=True)
         late = None
@@ -1888,8 +2116,12 @@ def main():
             t = load()["theme"]
             dk = _lum(t["panel"]) < 0.42
             style_titlebar(TITLE, t["c1"], "#eef2fb" if dk else "#12161f", t["panel"], dk)
+            threading.Thread(target=watch_restore, args=(TITLE,), daemon=True).start()
             if late:
                 late()
+            if fs:
+                time.sleep(0.7)
+                api.set_fullscreen(True)
         wv.start(ready)
     else:
         webbrowser.open(url)
